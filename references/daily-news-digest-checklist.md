@@ -7,8 +7,10 @@
 - [ ] **Automation が保存済み** — Cursor Automations で Daily News Digest ワークフローが有効
 - [ ] **Cloud Agents が有効** — 自動実行に Cloud が必要な場合、設定がオン
 - [ ] **GitHub 連携** — [Cloud Agents](https://cursor.com/dashboard/cloud-agents) で GitHub が **Connected**、Default repository に `shin-takoyaki/learning-notebooklm-workflow`（または `learning-notebooklm-workflow`）が選択可能（Cloud が成果物を push する場合）
-- [ ] **Playwright プロファイル** — `.notebooklm-playwright-profile` で Google / NotebookLM にログイン済み
+- [ ] **Playwright プロファイル**（ローカル実行/`--auth-mode profile`） — `.notebooklm-playwright-profile` で Google / NotebookLM にログイン済み
   - 未ログインの場合: 通常 Chrome で `https://notebooklm.google.com/` を開き、同プロファイル相当のアカウントでログイン
+- [ ] **storage-state Secret**（Cloud Agent実行/`--auth-mode storage-state`） — Cursor Automation Secret `NOTEBOOKLM_STORAGE_STATE_JSON` が設定済みで期限切れでない
+  - 設定手順・失効時の復旧は [docs/CLOUD-NOTEBOOKLM.md](../docs/CLOUD-NOTEBOOKLM.md) を参照
 - [ ] **Node / Playwright** — リポジトリルートで `node scripts/notebooklm_web_upload.mjs --help` が動く
 
 ## 2. 当日出力フォルダの確認
@@ -60,9 +62,10 @@ Get-ChildItem $dir | Select-Object Name, Length, LastWriteTime
 
 ### 失敗・要対応の目安
 
-- **ステータス**: `失敗` / `要手動対応` / ログイン関連メッセージ
+- **ステータス**: `失敗` / `部分成功` / `要手動対応` / ログイン関連メッセージ
 - **手動介入ポイント**: 2FA、Googleログイン拒否、UI変更などが記載
 - **URLソース追加失敗**: 一部URLのみ失敗 → 手動で残りを追加
+- **判定「❌ 失敗（セッション失効）」**（Cloud Agent実行時）: `NOTEBOOKLM_STORAGE_STATE_JSON` の期限切れ → 下記セクション D へ
 - **エラー**: 非空 → 下記フォールバックへ
 
 ## 4. 手動フォールバック
@@ -86,6 +89,13 @@ Get-ChildItem $dir | Select-Object Name, Length, LastWriteTime
 1. 通常ブラウザで NotebookLM にログインできるか確認
 2. `.notebooklm-playwright-profile` を使った再実行
 3. それでもダメなら **B** の完全手動投入
+
+### D. Cloud Agent実行でセッション失効（exit code 3）
+
+1. ローカルPCで `npm run daily-news:export-session` を実行
+2. Cursor Automation Secret `NOTEBOOKLM_STORAGE_STATE_JSON` を更新（[docs/CLOUD-NOTEBOOKLM.md](../docs/CLOUD-NOTEBOOKLM.md) 参照）
+3. `npm run daily-news:upload:cloud -- --date YYYY-MM-DD` を再実行
+4. 急ぎの場合は **B** の完全手動投入
 
 ## 5. 今日の分を手動で再実行するコマンド
 

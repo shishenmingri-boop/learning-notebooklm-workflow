@@ -69,7 +69,8 @@ learning-output/
 9. PlaywrightでNotebookLMノート作成とソースアップロードを実行します。
    - NotebookLM投入用Markdownファイルをアップロードします。
    - `sources.md` に集約されたURLもNotebookLMのURL/ウェブサイトソースとして追加します。
-10. `notebooklm-upload-result.md` を書きます。
+   - スクリプトはソース件数検証（期待件数と実際のソース件数の比較）と取り込みエラー検出を行います。
+10. `notebooklm-upload-result.md` を書きます。exit code が 0 以外（部分成功=2、失敗=1）の場合は、結果ファイルの「ソース件数検証」「取り込みエラーソース」「未確認チェックポイント」を確認し、不足ソースを手動で補います。
 11. `README.md` を作成します。
 12. 最終的なパッケージ構成を検証します。
 

@@ -12,7 +12,12 @@ if (args.help || args.h) {
 オプション:
   --output-dir DIR          NotebookLM用Markdownファイルを含むディレクトリ
   --notebook-title TITLE    UIで可能な場合に使うノート名
-  --user-data-dir DIR       永続化するPlaywrightプロファイルのディレクトリ
+  --auth-mode MODE          profile（既定、永続プロファイル） または storage-state（Cloud Agent向け）
+  --user-data-dir DIR       永続化するPlaywrightプロファイルのディレクトリ（auth-mode=profile用）
+  --storage-state-file PATH storage-state JSONファイルのパス（auth-mode=storage-state用）
+                           省略時は環境変数 NOTEBOOKLM_STORAGE_STATE_JSON（JSON文字列）を使用
+  --refreshed-storage-state-file PATH
+                           成功時に延命したstorage-stateを書き出す先。既定: 出力ディレクトリ内
   --browser-channel CHANNEL 通常ブラウザのチャンネル。既定: auto。例: chrome, msedge
   --executable-path PATH    使用するChrome/Edge実行ファイルのパス
   --files A.md,B.md         出力ディレクトリからの相対パス、または絶対パスをカンマ区切りで指定
@@ -34,9 +39,20 @@ if (args.help || args.h) {
 }
 const outputDir = path.resolve(args["output-dir"] || "learning-output");
 const notebookTitle = args["notebook-title"] || "学習ノート";
+const authMode = (args["auth-mode"] || "profile").trim().toLowerCase();
+if (!["profile", "storage-state"].includes(authMode)) {
+  console.error(`未対応のauth-modeです: ${authMode}（profile または storage-state を指定してください）`);
+  process.exit(1);
+}
 const defaultUserDataDir = path.resolve(".notebooklm-playwright-profile");
 const userDataDir = path.resolve(args["user-data-dir"] || defaultUserDataDir);
 const usingDefaultProfile = !args["user-data-dir"];
+const storageStateFileArg = args["storage-state-file"]
+  ? (path.isAbsolute(args["storage-state-file"]) ? args["storage-state-file"] : path.resolve(args["storage-state-file"]))
+  : "";
+const refreshedStorageStatePath = args["refreshed-storage-state-file"]
+  ? (path.isAbsolute(args["refreshed-storage-state-file"]) ? args["refreshed-storage-state-file"] : path.resolve(args["refreshed-storage-state-file"]))
+  : path.resolve(outputDir, "notebooklm-refreshed-storage-state.json");
 const requestedBrowserChannel = args["browser-channel"] || args.channel || process.env.NOTEBOOKLM_BROWSER_CHANNEL || "auto";
 const executablePath = args["executable-path"] ? path.resolve(args["executable-path"]) : "";
 const allowBundledChromium = args["allow-bundled-chromium"] === "true";
@@ -67,6 +83,7 @@ const deepResearchQueries = skipDeepResearch
     : extractQueriesFromFile(deepResearchQueryFile));
 
 const resultPath = path.resolve(outputDir, "notebooklm-upload-result.md");
+const failureScreenshotPath = path.resolve(outputDir, "notebooklm-failure.png");
 const rl = readline.createInterface({ input, output });
 const result = {
   startedAt: new Date().toISOString(),
@@ -77,6 +94,14 @@ const result = {
   targetSourceUrls,
   uploadedSourceUrls: [],
   failedSourceUrls: [],
+  sourceCountCheck: { expected: 0, actual: 0, ok: null },
+  errorSources: [],
+  unconfirmedCheckpoints: [],
+  failureScreenshot: "",
+  authMode,
+  sessionExpired: false,
+  sessionRefreshed: false,
+  refreshedStorageStatePath: "",
   deepResearch: {
     targetQueries: deepResearchQueries,
     completedQueries: [],
@@ -95,26 +120,44 @@ const result = {
     headless,
   },
 };
+const sourceItemSelectors = [
+  ".single-source-container",
+  "mat-card.source-card",
+  "[data-testid='source-item']",
+  ".source-item",
+  "source-list-item",
+];
 let browserContext;
+let currentPage;
 
 try {
-  result.diagnostics.push(
-    usingDefaultProfile
-      ? `既定の安定プロファイルを使用: ${userDataDir}`
-      : `カスタムプロファイルを使用: ${userDataDir}`,
-  );
+  if (authMode === "profile") {
+    result.diagnostics.push(
+      usingDefaultProfile
+        ? `既定の安定プロファイルを使用: ${userDataDir}`
+        : `カスタムプロファイルを使用: ${userDataDir}`,
+    );
+  }
   assertOutputFiles(targetFiles);
   const { chromium } = await import("playwright").catch(() => {
     throw new Error("Playwrightがインストールされていません。次を実行してください: npm install -D playwright && npx playwright install chrome");
   });
 
-  browserContext = await launchPersistentContext(chromium);
+  browserContext = authMode === "storage-state"
+    ? await launchStorageStateContext(chromium)
+    : await launchPersistentContext(chromium);
   const page = browserContext.pages()[0] || await browserContext.newPage();
+  currentPage = page;
 
   await page.goto("https://notebooklm.google.com/", { waitUntil: "domcontentloaded", timeout: 60000 });
   await assertGoogleLoginBrowserAccepted(page);
-  await maybeLoginCheckpoint(page);
-  await assertGoogleLoginBrowserAccepted(page);
+
+  if (authMode === "storage-state") {
+    await assertSessionValid(page);
+  } else {
+    await maybeLoginCheckpoint(page);
+    await assertGoogleLoginBrowserAccepted(page);
+  }
 
   await createNotebook(page);
   await page.waitForTimeout(1500);
@@ -123,15 +166,27 @@ try {
   await maybeSetTitle(page, notebookTitle);
   await uploadFiles(page, targetFiles);
   await addSourceUrls(page, targetSourceUrls);
+  await verifySourceIngestion(page);
   await dismissLingeringOverlay(page);
   await runDeepResearch(page, deepResearchQueries);
   await dismissLingeringOverlay(page);
   await clickQuiz(page);
 
-  result.status = "成功またはユーザー確認済み";
+  const partial = isPartialSuccess();
+  result.status = partial ? "部分成功" : "成功またはユーザー確認済み";
   result.notebookUrl = page.url();
+  if (partial) {
+    await saveFailureScreenshot(page);
+  }
+  if (authMode === "storage-state" && !partial) {
+    await saveRefreshedStorageState(browserContext);
+  }
   await writeResult();
   console.log(`NotebookLMアップロード結果を書き込みました: ${resultPath}`);
+  if (partial) {
+    console.warn("一部のソース取り込みを確認できませんでした。結果ファイルの検証セクションを確認してください。");
+    process.exitCode = 2;
+  }
 
   if (args["close-browser"] === "true") {
     await browserContext.close();
@@ -143,15 +198,21 @@ try {
   }
 } catch (error) {
   result.errors.push(error instanceof Error ? error.message : String(error));
+  if (currentPage) {
+    await saveFailureScreenshot(currentPage);
+  }
   await writeResult();
   if (browserContext) {
     await browserContext.close().catch(() => {});
     browserContext = undefined;
   }
   console.error(error instanceof Error ? error.message : error);
-  process.exitCode = 1;
+  process.exitCode = result.sessionExpired ? 3 : 1;
 } finally {
   rl.close();
+  // 非TTY環境（Cloud Agent等）ではstdinが閉じずイベントループが残り続けることがあるため、
+  // 結果書き込み完了後は明示的にプロセスを終了する。
+  process.exit(process.exitCode ?? 0);
 }
 
 function parseArgs(argv) {
@@ -271,6 +332,121 @@ async function launchPersistentContext(chromium) {
   ].join("\n"));
 }
 
+function resolveStorageState() {
+  if (storageStateFileArg) {
+    if (!fs.existsSync(storageStateFileArg)) {
+      throw new Error(`指定されたstorage-stateファイルが見つかりません: ${storageStateFileArg}`);
+    }
+    result.diagnostics.push(`storage-stateファイルを使用: ${storageStateFileArg}`);
+    return JSON.parse(fs.readFileSync(storageStateFileArg, "utf8"));
+  }
+
+  const envValue = process.env.NOTEBOOKLM_STORAGE_STATE_JSON;
+  if (envValue) {
+    result.diagnostics.push("環境変数 NOTEBOOKLM_STORAGE_STATE_JSON からstorage-stateを読み込みました。");
+    try {
+      return JSON.parse(envValue);
+    } catch (error) {
+      throw new Error(`環境変数 NOTEBOOKLM_STORAGE_STATE_JSON のJSON解析に失敗しました: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
+  throw new Error("auth-mode=storage-stateですが、--storage-state-file も 環境変数 NOTEBOOKLM_STORAGE_STATE_JSON も指定されていません。`npm run daily-news:export-session` でセッションをエクスポートしてください。");
+}
+
+async function launchStorageStateContext(chromium) {
+  const storageState = resolveStorageState();
+  const baseOptions = {
+    headless,
+    viewport: { width: 1440, height: 1000 },
+    acceptDownloads: true,
+  };
+
+  if (executablePath) {
+    if (!fs.existsSync(executablePath)) {
+      throw new Error(`指定されたブラウザ実行ファイルが見つかりません: ${executablePath}`);
+    }
+    result.browser.launchedWith = `executable-path:${executablePath}`;
+    const browser = await chromium.launch({ headless, executablePath });
+    return browser.newContext({ ...baseOptions, storageState });
+  }
+
+  const channels = normalizeBrowserChannels(requestedBrowserChannel);
+  const requestedChannelIsAuto = String(requestedBrowserChannel || "auto").trim().toLowerCase() === "auto";
+  const launchErrors = [];
+
+  for (const channel of channels) {
+    if (channel === "chromium") {
+      if (!allowBundledChromium) {
+        throw new Error([
+          "Playwright同梱ChromiumはGoogleログインで拒否されることがあるため既定では使いません。",
+          "通常のGoogle ChromeまたはMicrosoft Edgeをインストールし、`--browser-channel chrome` または `--browser-channel msedge` を指定してください。",
+          "検証目的で同梱Chromiumを使う場合のみ `--allow-bundled-chromium true --browser-channel chromium` を指定してください。",
+        ].join(" "));
+      }
+      result.browser.launchedWith = "bundled-chromium";
+      const browser = await chromium.launch({ headless });
+      return browser.newContext({ ...baseOptions, storageState });
+    }
+
+    try {
+      result.browser.launchedWith = `channel:${channel}`;
+      const browser = await chromium.launch({ headless, channel });
+      return await browser.newContext({ ...baseOptions, storageState });
+    } catch (error) {
+      launchErrors.push(`${channel}: ${error instanceof Error ? error.message : String(error)}`);
+      if (!requestedChannelIsAuto) break;
+    }
+  }
+
+  result.browser.launchedWith = "未起動";
+  throw new Error([
+    "通常のGoogle ChromeまたはMicrosoft Edgeを起動できませんでした。",
+    "Chrome/Edgeをインストールして再実行するか、`--executable-path` でブラウザ実行ファイルを指定してください。",
+    "",
+    "起動エラー:",
+    ...launchErrors.map((item) => `- ${item}`),
+  ].join("\n"));
+}
+
+// Cloud Agent実行では重い投入処理に入る前に、セッションが有効かを最短で判定する。
+// 失効時は数分待たせず即座に打ち切り、専用の復旧手順を記録する。
+async function assertSessionValid(page) {
+  const loginRequired = await looksLikeLoginRequired(page);
+
+  if (!loginRequired) {
+    result.diagnostics.push("セッション事前検証: 有効なセッションを確認しました。");
+    return;
+  }
+
+  result.sessionExpired = true;
+  throw new Error([
+    "Google storage-state のセッションが期限切れのため、Cloud Agentからの自動投入は完了できませんでした。",
+    `（${new Date().toISOString()} に再試行済み）`,
+    "",
+    "手動投入が必要な理由: ブラウザ起動前のログイン検証でセッション失効と判定。Googleログイン・2FAはCloud Agentから更新できません。",
+    "",
+    "復旧手順:",
+    "1. ローカルPCで `npm run daily-news:export-session` を実行",
+    "2. Cursor Automation Secret の storage-state を更新（docs/CLOUD-NOTEBOOKLM.md 参照）",
+    "3. 同じコマンドを再実行",
+    "または notebooklm-upload-result.md の手動投入手順に従ってください。",
+  ].join("\n"));
+}
+
+async function saveRefreshedStorageState(browserContext) {
+  try {
+    const storageState = await browserContext.storageState();
+    fs.mkdirSync(path.dirname(refreshedStorageStatePath), { recursive: true });
+    fs.writeFileSync(refreshedStorageStatePath, JSON.stringify(storageState), "utf8");
+    result.sessionRefreshed = true;
+    result.refreshedStorageStatePath = path.relative(process.cwd(), refreshedStorageStatePath);
+    result.diagnostics.push(`セッションを延命し、storage-stateを再保存しました: ${result.refreshedStorageStatePath}`);
+  } catch (error) {
+    result.diagnostics.push(`storage-stateの再保存に失敗しました: ${error instanceof Error ? error.message : String(error)}`);
+  }
+}
+
 function normalizeBrowserChannels(value) {
   const normalized = String(value || "auto").trim().toLowerCase();
   const supportedChannels = [
@@ -294,10 +470,12 @@ async function checkpoint(message) {
   result.manualCheckpoints.push(message);
   if (autoContinue) {
     console.log(`\n[auto-continue] ${message}`);
+    result.unconfirmedCheckpoints.push(message);
     await new Promise((resolve) => setTimeout(resolve, 5000));
-    return;
+    return false;
   }
   await rl.question(`\n${message}\n`);
+  return true;
 }
 
 async function maybeLoginCheckpoint(page) {
@@ -466,22 +644,29 @@ async function maybeSetTitle(page, title) {
 }
 
 async function uploadFiles(page, files) {
+  const before = (await countSources(page)).count;
   let fileInput = page.locator("input[type='file']").first();
   if (!(await fileInput.count().catch(() => 0))) {
     await clickUploadEntryPoint(page);
-    await page.waitForTimeout(1500);
     fileInput = page.locator("input[type='file']").first();
+    await fileInput.waitFor({ state: "attached", timeout: 10000 }).catch(() => {});
   }
 
   if (await fileInput.count().catch(() => 0)) {
     await fileInput.setInputFiles(files);
     result.uploadedFiles = files.map((file) => path.relative(process.cwd(), file));
-    await page.waitForTimeout(5000);
+    const reached = await waitForSourceCountAtLeast(page, before + files.length, 30000);
+    result.diagnostics.push(
+      reached
+        ? `ファイルアップロード後のソース件数を確認: ${before + files.length}件以上`
+        : `ファイルアップロード後のソース件数が期待値(${before + files.length})に達しませんでした`,
+    );
     return;
   }
 
-  await checkpoint("ファイルアップロード入力を見つけられませんでした。ブラウザでMarkdownファイルを手動アップロードしてからEnterを押してください。");
-  result.uploadedFiles = files.map((file) => `${path.relative(process.cwd(), file)} (ユーザー確認済み)`);
+  const confirmed = await checkpoint("ファイルアップロード入力を見つけられませんでした。ブラウザでMarkdownファイルを手動アップロードしてからEnterを押してください。");
+  const suffix = confirmed ? "(ユーザー確認済み)" : "(未確認・要手動確認)";
+  result.uploadedFiles = files.map((file) => `${path.relative(process.cwd(), file)} ${suffix}`);
 }
 
 async function addSourceUrls(page, urls) {
@@ -494,45 +679,61 @@ async function addSourceUrls(page, urls) {
   const failed = [];
 
   for (const url of urls) {
-    try {
-      await addSingleSourceUrl(page, url);
+    let lastError = "";
+    let added = false;
+    for (let attempt = 1; attempt <= 2 && !added; attempt += 1) {
+      try {
+        if (attempt > 1) {
+          await dismissLingeringOverlay(page);
+          result.diagnostics.push(`NotebookLM URLソース追加リトライ: ${url}`);
+        }
+        await addSingleSourceUrl(page, url);
+        added = true;
+      } catch (error) {
+        lastError = error instanceof Error ? error.message : String(error);
+      }
+    }
+    if (added) {
       result.uploadedSourceUrls.push(url);
       result.diagnostics.push(`NotebookLM URLソース追加成功: ${url}`);
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      result.failedSourceUrls.push(`${url} (${message})`);
-      result.diagnostics.push(`NotebookLM URLソース追加失敗: ${url}: ${message}`);
+    } else {
+      result.failedSourceUrls.push(`${url} (${lastError})`);
+      result.diagnostics.push(`NotebookLM URLソース追加失敗: ${url}: ${lastError}`);
       failed.push(url);
-      break;
+      await dismissLingeringOverlay(page);
     }
   }
 
   if (failed.length > 0) {
-    const remaining = urls.filter((url) => !result.uploadedSourceUrls.includes(url));
-    await checkpoint([
-      "URLソースの自動追加を完了できませんでした。",
+    const confirmed = await checkpoint([
+      "一部のURLソースを自動追加できませんでした。",
       "開いているNotebookLM画面で次のURLをソースとして手動追加してからEnterを押してください。",
-      ...remaining.map((url) => `- ${url}`),
+      ...failed.map((url) => `- ${url}`),
     ].join("\n"));
-    for (const url of remaining) {
-      if (!result.uploadedSourceUrls.includes(url)) {
+    if (confirmed) {
+      for (const url of failed) {
         result.uploadedSourceUrls.push(`${url} (ユーザー確認済み)`);
       }
+      result.failedSourceUrls = result.failedSourceUrls.filter(
+        (item) => !failed.some((url) => item.startsWith(`${url} (`)),
+      );
     }
   }
 }
 
 async function addSingleSourceUrl(page, url) {
+  const before = (await countSources(page)).count;
   await clickAddSourceEntryPoint(page);
-  await page.waitForTimeout(1000);
   await clickWebsiteEntryPoint(page);
-  await page.waitForTimeout(500);
 
   const input = await findUrlInput(page);
   await input.fill(url, { timeout: 5000 });
 
   await clickSubmitUrlSource(page);
-  await page.waitForTimeout(2500);
+  const reached = await waitForSourceCountAtLeast(page, before + 1, 15000);
+  if (!reached) {
+    throw new Error("URL追加後にソース件数の増加を確認できませんでした");
+  }
 }
 
 async function clickAddSourceEntryPoint(page) {
@@ -593,6 +794,102 @@ async function clickFirstVisible(candidates, timeoutMs, label) {
     result.diagnostics.push(`${label}をクリック: ${ready.label}`);
   } catch (error) {
     throw new Error(`${label}のクリックに失敗しました: ${ready.label}: ${error instanceof Error ? error.message : String(error)}`);
+  }
+}
+
+async function countSources(page) {
+  for (const selector of sourceItemSelectors) {
+    const count = await page.locator(selector).count().catch(() => 0);
+    if (count > 0) return { count, selector };
+  }
+  return { count: 0, selector: "" };
+}
+
+async function waitForSourceCountAtLeast(page, expected, timeoutMs) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const { count } = await countSources(page);
+    if (count >= expected) return true;
+    await new Promise((resolve) => setTimeout(resolve, 500));
+  }
+  return false;
+}
+
+async function verifySourceIngestion(page) {
+  const manualSuffixPattern = /\((ユーザー確認済み|未確認・要手動確認)\)$/;
+  const expected = result.uploadedFiles.filter((file) => !manualSuffixPattern.test(file)).length
+    + result.uploadedSourceUrls.filter((url) => !manualSuffixPattern.test(url)).length;
+  result.sourceCountCheck.expected = expected;
+
+  await waitForSourceCountAtLeast(page, expected, 30000);
+  const { count, selector } = await countSources(page);
+  result.sourceCountCheck.actual = count;
+  result.sourceCountCheck.ok = count >= expected;
+  result.diagnostics.push(
+    `ソース件数検証: 期待${expected}件 / 実際${count}件${selector ? ` (selector: ${selector})` : ""}`,
+  );
+
+  await waitForSourceProcessing(page, 90000);
+  await detectErrorSources(page);
+}
+
+// ソースの取り込み（フェッチ・解析）は非同期に進み、エラー表示も後から出るため、
+// スピナーが消えるまで待ってからエラー検出する。
+async function waitForSourceProcessing(page, timeoutMs) {
+  const spinner = page.locator("[role='progressbar'], mat-spinner, mat-progress-spinner, .loading-spinner");
+  const deadline = Date.now() + timeoutMs;
+  await new Promise((resolve) => setTimeout(resolve, 3000));
+  while (Date.now() < deadline) {
+    const count = await spinner.count().catch(() => 0);
+    if (count === 0) {
+      result.diagnostics.push("ソース取り込み処理の完了を確認しました（スピナーなし）。");
+      return;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+  }
+  result.diagnostics.push(`ソース取り込み処理の完了待ちがタイムアウトしました（${Math.round(timeoutMs / 1000)}秒）。`);
+}
+
+async function detectErrorSources(page) {
+  const errorPattern = /インポートできません|ソースの制限|読み込めません|エラーが発生|failed to import|could not import|unable to import/i;
+  for (const selector of sourceItemSelectors) {
+    const items = page.locator(selector);
+    const count = await items.count().catch(() => 0);
+    if (count === 0) continue;
+    for (let index = 0; index < count; index += 1) {
+      const text = await items.nth(index).innerText({ timeout: 2000 }).catch(() => "");
+      if (errorPattern.test(text)) {
+        const summary = text.replace(/\s+/g, " ").trim().slice(0, 120);
+        result.errorSources.push(summary);
+        result.diagnostics.push(`取り込みエラーソースを検出: ${summary}`);
+      }
+    }
+    break;
+  }
+
+  const bodyText = await page.locator("body").innerText({ timeout: 3000 }).catch(() => "");
+  if (result.errorSources.length === 0 && errorPattern.test(bodyText)) {
+    result.errorSources.push("画面上に取り込みエラーメッセージを検出（該当ソースの特定は手動確認が必要）");
+    result.diagnostics.push("画面全体で取り込みエラーメッセージを検出しました。");
+  }
+}
+
+function isPartialSuccess() {
+  if (result.sourceCountCheck.ok === false) return true;
+  if (result.errorSources.length > 0) return true;
+  if (result.failedSourceUrls.length > 0) return true;
+  if (result.unconfirmedCheckpoints.length > 0) return true;
+  return false;
+}
+
+async function saveFailureScreenshot(page) {
+  try {
+    fs.mkdirSync(outputDir, { recursive: true });
+    await page.screenshot({ path: failureScreenshotPath, fullPage: false, timeout: 10000 });
+    result.failureScreenshot = path.relative(process.cwd(), failureScreenshotPath);
+    result.diagnostics.push(`失敗時スクリーンショットを保存: ${result.failureScreenshot}`);
+  } catch (error) {
+    result.diagnostics.push(`スクリーンショット保存に失敗: ${error instanceof Error ? error.message : String(error)}`);
   }
 }
 
@@ -776,7 +1073,7 @@ async function writeResult() {
     "",
     "## 実行サマリー",
     "",
-    `- 判定: ${result.status === "成功またはユーザー確認済み" ? "✅ 成功またはユーザー確認済み" : "❌ 失敗"}`,
+    `- 判定: ${result.status === "成功またはユーザー確認済み" ? "✅ 成功またはユーザー確認済み" : result.status === "部分成功" ? "⚠ 部分成功" : result.sessionExpired ? "❌ 失敗（セッション失効）" : "❌ 失敗"}`,
     `- 実行開始: ${result.startedAt}`,
     `- 実行終了: ${finishedAt}`,
     `- 所要時間(秒): ${durationSec}`,
@@ -796,9 +1093,14 @@ async function writeResult() {
     `- 要求チャンネル: ${result.browser.requestedChannel}`,
     `- 起動方式: ${result.browser.launchedWith}`,
     `- 実行ファイル: ${result.browser.executablePath || "未指定"}`,
-    `- Playwrightプロファイル: ${result.browser.userDataDir}`,
-    `- プロファイルモード: ${result.browser.profileMode}`,
+    `- Playwrightプロファイル: ${authMode === "profile" ? result.browser.userDataDir : "未使用（storage-stateモード）"}`,
+    `- プロファイルモード: ${authMode === "profile" ? result.browser.profileMode : "n/a"}`,
     `- ヘッドレス: ${result.browser.headless ? "true" : "false"}`,
+    "",
+    "## 認証",
+    "",
+    `- 認証モード: ${result.authMode}`,
+    `- セッション延命: ${result.sessionRefreshed ? `実施済み（${result.refreshedStorageStatePath}）` : "未実施"}`,
     "",
     "## 投入対象ファイル",
     "",
@@ -819,6 +1121,24 @@ async function writeResult() {
     "## URLソース追加失敗",
     "",
     ...(result.failedSourceUrls.length ? result.failedSourceUrls.map((url) => `- ${url}`) : ["- なし"]),
+    "",
+    "## ソース件数検証",
+    "",
+    `- 期待件数: ${result.sourceCountCheck.expected}`,
+    `- 実際の件数: ${result.sourceCountCheck.actual}`,
+    `- 判定: ${result.sourceCountCheck.ok === null ? "未実施" : result.sourceCountCheck.ok ? "一致" : "不一致"}`,
+    "",
+    "## 取り込みエラーソース",
+    "",
+    ...(result.errorSources.length ? result.errorSources.map((item) => `- ${item}`) : ["- なし"]),
+    "",
+    "## 未確認チェックポイント（自動実行のため人による確認なし）",
+    "",
+    ...(result.unconfirmedCheckpoints.length ? result.unconfirmedCheckpoints.map((item) => `- ${item.split("\n")[0]}`) : ["- なし"]),
+    "",
+    "## 失敗時スクリーンショット",
+    "",
+    result.failureScreenshot ? `- [notebooklm-failure.png](${result.failureScreenshot.replace(/\\/g, "/")})` : "- なし",
     "",
     "## Deep Research対象クエリ",
     "",
@@ -873,6 +1193,24 @@ function buildImmediateActions() {
     return [
       "NotebookLM画面でソース取り込み完了を確認する",
       "`notebooklm-prompt.md` をNotebookLMチャットに貼り付ける",
+    ];
+  }
+
+  if (result.status === "部分成功") {
+    return [
+      "「ソース件数検証」「取り込みエラーソース」「URLソース追加失敗」「未確認チェックポイント」を確認する",
+      "不足しているソースをNotebookLM画面から手動で追加する",
+      "スクリーンショット（notebooklm-failure.png）があれば画面状態を確認する",
+      "完了後、`notebooklm-prompt.md` をNotebookLMチャットに貼り付ける",
+    ];
+  }
+
+  if (result.sessionExpired) {
+    return [
+      "ローカルPCで `npm run daily-news:export-session` を実行する",
+      "Cursor Automation Secret の storage-state を更新する（docs/CLOUD-NOTEBOOKLM.md 参照）",
+      "同じコマンドを再実行する",
+      "急ぎの場合は notebooklm-upload-result.md の手動フォールバック手順に従って手動投入する",
     ];
   }
 

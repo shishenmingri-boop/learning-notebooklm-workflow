@@ -18,6 +18,8 @@
     "note:publish:dry-run": "node scripts/note_web_publish.mjs --dry-run true",
     "note:publish:draft": "node scripts/note_web_publish.mjs --mode draft --dry-run false",
     "note:publish": "node scripts/note_web_publish.mjs --mode publish --dry-run false",
+    "daily-news:export-session": "node scripts/notebooklm_export_session.mjs",
+    "daily-news:upload:cloud": "node scripts/daily_news_upload_cloud.mjs",
     "test": "echo \"Error: no test specified\" && exit 1"
   },
   "keywords": [],

@@ -132,7 +132,37 @@ URLソース:
 - 現在のURLが記録されている
 - ソースファイルがファイル入力に送信された、またはユーザーがアップロード完了を確認した
 - `sources.md` のURLがURL/ウェブサイトソースとして追加された、またはユーザーが追加完了を確認した
+- ソース件数検証で「期待件数（ファイル数＋URL数）≦ 実際のソース件数」が確認されている
+- ソース一覧に「インポートできません」等の取り込みエラーが検出されていない
 - `notebooklm-upload-result.md` にステータスが記録されている
+
+## 認証モード（--auth-mode）
+
+- `profile`（既定）: `--user-data-dir` の永続Chromeプロファイルでログイン状態を保持する。ローカルPCでの実行を想定。
+- `storage-state`: GUIを持たないCloud Agentなど、永続プロファイルを持ち込めない環境向け。`--storage-state-file` または環境変数 `NOTEBOOKLM_STORAGE_STATE_JSON` で渡したセッション（Cookie）を非永続コンテキストに読み込んでNotebookLMへアクセスする。セットアップ手順は [docs/CLOUD-NOTEBOOKLM.md](../docs/CLOUD-NOTEBOOKLM.md) を参照。
+
+`storage-state` モードでは、重い投入処理に入る前に `https://notebooklm.google.com/` へのアクセス結果を最大15秒で判定し、ログインが必要と判断した場合は即座に失敗として打ち切る（セッション失効、exit code 3）。Cloud Agentから人手を介さず数分待たせるのではなく、最短で復旧手順を提示することを優先する。
+
+## 部分成功と終了コード
+
+判定は4値です。
+
+- 成功またはユーザー確認済み: exit code 0
+- 部分成功: exit code 2。次のいずれかに該当する場合
+  - ソース件数検証が不一致
+  - 取り込みエラーソースを検出
+  - URLソース追加に失敗が残っている
+  - `--auto-continue` で人による確認なしにチェックポイントを通過した（結果ファイルの「未確認チェックポイント」に記録される）
+- セッション失効: exit code 3。`--auth-mode storage-state` でログイン画面へのリダイレクトを検知した場合。Cloud Agentからは復旧不可能なため、`docs/CLOUD-NOTEBOOKLM.md` の復旧手順（ローカルで再エクスポート→Secret更新→再実行）を結果ファイルに記録する。
+- 失敗（その他）: exit code 1
+
+automation（無人実行）では exit code を監視し、0以外の場合は `notebooklm-upload-result.md` の「ソース件数検証」「取り込みエラーソース」「未確認チェックポイント」「認証」と、保存されていれば `notebooklm-failure.png` を確認してください。
+
+`storage-state` モードで投入に成功した場合、出力ディレクトリへ延命後のセッション（`notebooklm-refreshed-storage-state.json`）を保存する。Googleはアクティブなセッションの有効期限を延長することが多いため、成功が続く限りSecretの手動更新は不要になる場合が多い。
+
+`--auto-continue` でチェックポイントに落ちた項目は「ユーザー確認済み」ではなく「未確認・要手動確認」として記録されます。
+
+URLソース追加は1件失敗しても停止せず、各URLを1回リトライした上で残り全件を処理し、失敗一覧をまとめて記録します。
 
 ## 失敗時の扱い
 

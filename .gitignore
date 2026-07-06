@@ -6,3 +6,6 @@
 content-queue/config.json
 content-queue/boards.json
 node_modules/
+.secrets/
+**/notebooklm-refreshed-storage-state.json
+*storage-state*.json
