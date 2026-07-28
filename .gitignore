@@ -1,11 +1,48 @@
+# Playwright / auth
 .notebooklm-playwright-profile/
 .notebooklm-news-playwright-profile/
 .note-playwright-profile/
 .pinterest-oauth-token.json
+.secrets/
+*storage-state*.json
+**/notebooklm-refreshed-storage-state.json
 .env
+.env.*
+
+# Dependencies / runtime
+node_modules/
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+
+# Local scrapes / temp debug dumps
+temp-*
+temp_*
+
+# MeCab / neologd (vendored elsewhere; do not commit)
+mecab-ipadic-neologd/
+tools/*.exe
+tools/neologd-dic/
+tools/7zr.exe
+tools/mecab*.exe
+
+# Content queues / local config
 content-queue/config.json
 content-queue/boards.json
-node_modules/
-.secrets/
-**/notebooklm-refreshed-storage-state.json
-*storage-state*.json
+content-queue/note-publish-state.json
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+
+# Accidental Explorer folders
+新しいフォルダー/
+
+# Daily news belongs in Projects/daily-news
+learning-output/*-news/
+learning-output/*monthly-news*/
+learning-output/*-board-meeting/
+
